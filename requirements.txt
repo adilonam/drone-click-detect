@@ -1,6 +1,11 @@
-ultralytics
+ultralytics>=8.3.100
 opencv-python-headless
 numpy
 matplotlib
+ipywidgets
+pillow
+gdown
+torch
+torchvision
 jupyter
 ipykernel
