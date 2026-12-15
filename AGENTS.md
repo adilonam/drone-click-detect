@@ -38,4 +38,4 @@ src/             # add when code is reusable
 
 ## Extra rules
 
-- For GitHub tasks, prefer the GitHub MCP.
+- For GitHub tasks, prefer the `gh` CLI (`gh auth`, `gh pr`, `gh api`).
