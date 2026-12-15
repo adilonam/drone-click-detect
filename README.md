@@ -5,7 +5,12 @@ Click-to-select object detection on a live camera / drone video stream. While wa
 ## Quick start
 
 1. Open this repo in the devcontainer (VS Code "Reopen in Container") or in GitHub Codespaces.
-2. Open `notebooks/test_visual_prompt.ipynb` and run the cells.
+2. Open a notebook and run the cells:
+   - `notebooks/01_yoloe_visual_prompt_bytetrack.ipynb` — YOLOE visual prompt + ByteTrack (fast)
+   - `notebooks/02_sam2_track_yolo_dinov2.ipynb` — SAM2 tracking seeded from `car.png` (exact instance)
+   - `notebooks/test_visual_prompt.ipynb` — earlier YOLOE smoke test
+
+Assets download into `download/` from Google Drive (gitignored). Both approach notebooks prefer CUDA FP16, then MPS, then CPU.
 
 Outside the devcontainer: `pip install -r requirements.txt`, then `jupyter lab`.
 
