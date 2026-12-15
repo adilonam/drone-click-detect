@@ -20,3 +20,7 @@ runs/
 
 # Secrets
 .env
+
+# Local assets / OS junk
+download/
+.DS_Store
