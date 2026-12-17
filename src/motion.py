@@ -90,33 +90,131 @@ def motion_diff_image(prev_gray: np.ndarray, gray: np.ndarray, M: np.ndarray) ->
     return diff
 
 
+def motion_hot_mask(diff: np.ndarray) -> np.ndarray:
+    """Bool mask of the bright (moving) pixels in a camera-removed frame diff."""
+    if diff is None or diff.size == 0:
+        return np.zeros((0, 0), dtype=bool)
+    nz = diff[diff > 0]
+    if nz.size < 30:
+        return np.zeros(diff.shape[:2], dtype=bool)
+    thr = max(12.0, float(np.percentile(nz, 65)))
+    hot = (diff >= thr).astype(np.uint8) * 255
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    hot = cv2.morphologyEx(hot, cv2.MORPH_CLOSE, k, iterations=2)
+    hot = cv2.morphologyEx(hot, cv2.MORPH_OPEN, k, iterations=1)
+    return hot > 0
+
+
+def motion_blob_box(
+    diff: np.ndarray,
+    *,
+    min_area_ratio: float = 0.0006,
+    pad: float = 0.2,
+) -> tuple[list[float] | None, float]:
+    """Largest moving blob in the frame-diff → xyxy box and area-ratio score."""
+    hot = motion_hot_mask(diff)
+    if hot.size == 0 or not hot.any():
+        return None, 0.0
+    h, w = hot.shape[:2]
+    n, _labels, stats, _cents = cv2.connectedComponentsWithStats(hot.astype(np.uint8), connectivity=8)
+    min_area = max(16, int(min_area_ratio * h * w))
+    best_i, best_area = -1, 0
+    for i in range(1, n):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        if area > best_area:
+            best_area, best_i = area, i
+    if best_i < 0:
+        return None, 0.0
+    x = int(stats[best_i, cv2.CC_STAT_LEFT])
+    y = int(stats[best_i, cv2.CC_STAT_TOP])
+    bw = int(stats[best_i, cv2.CC_STAT_WIDTH])
+    bh = int(stats[best_i, cv2.CC_STAT_HEIGHT])
+    pad_x, pad_y = int(bw * pad), int(bh * pad)
+    x1 = max(0, x - pad_x)
+    y1 = max(0, y - pad_y)
+    x2 = min(w, x + bw + pad_x)
+    y2 = min(h, y + bh + pad_y)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return None, 0.0
+    return [float(x1), float(y1), float(x2), float(y2)], float(best_area) / float(h * w)
+
+
+def mask_on_motion(mask: np.ndarray | None, diff: np.ndarray | None, *, min_frac: float = 0.08) -> bool:
+    """True if enough of the SAM2 mask sits on bright frame-diff pixels (still on the mover)."""
+    if mask is None or diff is None or diff.size == 0:
+        return True  # no motion signal → do not force a re-seed
+    hot = motion_hot_mask(diff)
+    if hot.shape != mask.shape:
+        hot = cv2.resize(hot.astype(np.uint8), (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_NEAREST).astype(bool)
+    m = int(mask.sum())
+    if m < 8:
+        return False
+    if not hot.any():
+        return True
+    return float(np.logical_and(mask, hot).sum()) / float(m) >= min_frac
+
+
 # --- drawing ----------------------------------------------------------------
+
+
+def overlay_font(img: np.ndarray) -> float:
+    return max(0.55, img.shape[1] / 1400.0)
+
+
+def overlay_text_y(img: np.ndarray, line: int = 1) -> int:
+    """Baseline y for top-left HUD lines (1 = status, 2 = motion, …)."""
+    font = overlay_font(img)
+    line_h = int(max(26, round(36 * font)))
+    return 8 + line * line_h
 
 
 def draw_direction(img: np.ndarray, cx: float, cy: float, vx: float, vy: float, text: str) -> None:
     """Red arrow from the object centroid along its velocity, plus a text line (in place)."""
     n = math.hypot(vx, vy)
+    arrow = max(40, int(0.05 * img.shape[1]))
+    thick = max(2, int(round(img.shape[1] / 640)))
+    font = overlay_font(img)
     if n > 0:
-        end = (int(cx + vx / n * 70), int(cy + vy / n * 70))
-        cv2.arrowedLine(img, (int(cx), int(cy)), end, (0, 0, 255), 4, tipLength=0.3)
-    cv2.putText(img, text, (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        end = (int(cx + vx / n * arrow), int(cy + vy / n * arrow))
+        cv2.arrowedLine(img, (int(cx), int(cy)), end, (0, 0, 255), thick, tipLength=0.3)
+    # Line 2 so it stays under the yellow SAM2 status line
+    cv2.putText(
+        img, text, (12, overlay_text_y(img, 2)),
+        cv2.FONT_HERSHEY_SIMPLEX, font, (0, 0, 255), max(2, thick),
+    )
+
+
+def colorize_diff(diff: np.ndarray, size: tuple[int, int] | None = None) -> np.ndarray:
+    """BGR false-color of camera-removed frame diff. `size` is (width, height) if resizing."""
+    vis = cv2.applyColorMap(np.clip(diff.astype(np.int32) * 4, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
+    if size is not None:
+        vis = cv2.resize(vis, size, interpolation=cv2.INTER_AREA)
+    cv2.putText(vis, "frame diff (camera removed)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+    return vis
 
 
 def paste_diff(img: np.ndarray, diff: np.ndarray, width: int = 320) -> None:
     """Small inset of the compensated frame difference in the top-right corner (in place)."""
-    small = cv2.resize(diff, (width, int(diff.shape[0] * width / diff.shape[1])))
-    vis = cv2.applyColorMap(np.clip(small.astype(np.int32) * 4, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
-    h, w = vis.shape[:2]
+    small = colorize_diff(diff, (width, int(diff.shape[0] * width / diff.shape[1])))
+    h, w = small.shape[:2]
     x0, y0 = img.shape[1] - w - 8, 8
-    img[y0 : y0 + h, x0 : x0 + w] = vis
+    img[y0 : y0 + h, x0 : x0 + w] = small
     cv2.rectangle(img, (x0, y0), (x0 + w, y0 + h), (255, 255, 255), 1)
-    cv2.putText(img, "frame diff (camera removed)", (x0 + 4, y0 + h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
 
-def annotate(img: np.ndarray, info: dict, scale: float = 1.0, meters_per_pixel: float = 0.0) -> None:
-    """Draw arrow, 'Moving <direction> <speed>' and the diff inset from a `MotionEstimator.update` result.
+def annotate(
+    img: np.ndarray,
+    info: dict,
+    scale: float = 1.0,
+    meters_per_pixel: float = 0.0,
+    paste_inset: bool = False,
+) -> None:
+    """Draw arrow and 'Moving <direction> <speed>' from a `MotionEstimator.update` result.
 
     `scale` converts the speed shown to original-video pixels (processed px -> original px).
+    Set `paste_inset=True` to also burn a small frame-diff into the top-right corner.
     """
     speed = info["speed"]
     if math.isfinite(speed):
@@ -126,8 +224,13 @@ def annotate(img: np.ndarray, info: dict, scale: float = 1.0, meters_per_pixel: 
         else:
             draw_direction(img, info["cx"], info["cy"], info["vcx"], info["vcy"], f"Moving {info['direction']}  {txt}")
     elif info["direction"] == "lost":
-        cv2.putText(img, "direction: lost", (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-    if info["diff"] is not None:
+        font = overlay_font(img)
+        thick = max(2, int(round(img.shape[1] / 640)))
+        cv2.putText(
+            img, "direction: lost", (12, overlay_text_y(img, 2)),
+            cv2.FONT_HERSHEY_SIMPLEX, font, (0, 0, 255), thick,
+        )
+    if paste_inset and info["diff"] is not None:
         paste_diff(img, info["diff"])
 
 

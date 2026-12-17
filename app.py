@@ -17,18 +17,21 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
-from streamlit_image_coordinates import streamlit_image_coordinates
+from PIL import Image
+from streamlit_cropper import st_cropper
 
 from src import hardware, motion
 from src import sam2_tracker as trk
 
 ROOT = Path(__file__).resolve().parent
 RUNS_DIR = ROOT / "runs" / "streamlit"
-DISPLAY_WIDTH = 960
 
 st.set_page_config(page_title="SAM2 video tracker", layout="wide")
 st.title("SAM2 video tracker")
-st.caption("Upload a video, draw a rectangle on a frame, then track that object with SAM2.")
+st.caption(
+    "Upload a video, place a movable box on a frame, then track with SAM2. "
+    "Detection runs on a low-res copy for speed; the export video can stay at input quality."
+)
 
 # --- hardware check: which SAM2 model fits this machine -------------------------
 hw = hardware.detect()
@@ -92,6 +95,39 @@ def save_upload(uploaded) -> Path:
     return Path(st.session_state["upload_path"])
 
 
+def itinerary_figure(path: pd.DataFrame, *, title: str = "Object itinerary — camera motion removed (color = speed)"):
+    """Scatter path in camera-removed coords; point color = speed (px/s)."""
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.plot(path["ref_x"], path["ref_y"], color="#90a4ae", lw=1.0, alpha=0.55, zorder=1)
+    sc = ax.scatter(
+        path["ref_x"],
+        path["ref_y"],
+        c=path["speed_px_s"],
+        cmap="inferno",
+        s=28,
+        zorder=2,
+        edgecolors="none",
+    )
+    ax.scatter(
+        [path["ref_x"].iloc[0]], [path["ref_y"].iloc[0]],
+        c="#43a047", s=90, marker="o", zorder=3, label="start",
+    )  # fmt: skip
+    ax.scatter(
+        [path["ref_x"].iloc[-1]], [path["ref_y"].iloc[-1]],
+        c="#e53935", s=90, marker="X", zorder=3, label="end",
+    )  # fmt: skip
+    ax.invert_yaxis()
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_xlabel("x (px, camera removed)")
+    ax.set_ylabel("y (px, camera removed)")
+    ax.set_title(title)
+    ax.legend(loc="best", fontsize=9)
+    cbar = fig.colorbar(sc, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label("speed (px/s)")
+    fig.tight_layout()
+    return fig
+
+
 # --- sidebar ------------------------------------------------------------------
 with st.sidebar:
     st.header("Settings")
@@ -99,8 +135,24 @@ with st.sidebar:
         "SAM2 weights (name or path)", recommended or "sam2.1_t.pt",
         help="A name such as sam2.1_t.pt is downloaded on first use. sam2.1_t.pt is the fastest.",
     )  # fmt: skip
-    imgsz_sam = st.select_slider("SAM2 image size", [512, 768, 1024], value=1024)
-    process_width = st.select_slider("Max frame width (px)", [640, 960, 1280, 1920], value=1280)
+    imgsz_sam = st.select_slider(
+        "SAM2 image size (model input)", [512, 768, 1024], value=512,
+        help="Smaller is faster. Used only for detection.",
+    )
+    process_width = st.select_slider(
+        "Detect frame width (low quality)", [320, 480, 640, 960, 1280], value=640,
+        help="SAM2 tracks on this downscaled width for speed. The export video stays at the input resolution.",
+    )
+    output_full_res = st.checkbox(
+        "Export video at input quality",
+        value=True,
+        help="Upscale boxes/masks onto original-resolution frames for tracked.mp4. Live preview stays low-res.",
+    )
+    use_motion_reseed = st.checkbox(
+        "Keep box on moving area (frame-diff)",
+        value=True,
+        help="If SAM2 drifts onto background, re-seed on the bright blob in the camera-removed frame diff.",
+    )
     frame_stride = st.number_input("Process every Nth frame", 1, 30, 2)
     max_frames = st.number_input("Max frames to track (0 = to the end)", 0, 1_000_000, 120)
     with st.expander("Re-seed when the object is lost"):
@@ -154,41 +206,49 @@ frame_idx = st.slider("Frame to select on (tracking starts here)", 0, n_frames -
 st.caption(f"Time: {frame_idx / info['fps']:.2f} s")
 
 frame = get_frame(str(video_path), frame_idx, int(process_width))  # BGR
-disp_w = min(DISPLAY_WIDTH, frame.shape[1])
-st.write("**Drag with the left mouse button on the frame** to draw a rectangle around the object.")
-select_key = f"select_{abs(hash((str(video_path), frame_idx, process_width)))}"
-box = st.session_state.get(f"{select_key}_box")  # last rectangle drawn on this frame
-# The component cannot draw while you drag; it reports the rectangle on mouse release.
-# So we keep the box and redraw this same image with the box on it.
-shown_frame = trk.draw_box(frame, box, thickness=3) if box is not None else frame
-event = streamlit_image_coordinates(
-    cv2.cvtColor(shown_frame, cv2.COLOR_BGR2RGB),
-    width=disp_w,
-    click_and_drag=True,
-    cursor="crosshair",
-    image_format="JPEG",
-    jpeg_quality=90,
-    key=select_key,
+st.write(
+    "**Move and resize the red box** on the frame (drag inside to move, drag the corners/edges to resize). "
+    "Same idea as the interactive rectangle in `notebooks/03_test_draw_crop.ipynb`."
 )
+select_key = f"select_{abs(hash((str(video_path), frame_idx, process_width)))}"
+pil_frame = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+# st_cropper returns coords in original image space (it scales the display box back).
+rect = st_cropper(
+    pil_frame,
+    realtime_update=True,
+    box_color="#FF0000",
+    aspect_ratio=None,
+    return_type="box",
+    key=select_key,
+    should_resize_image=True,
+    stroke_width=3,
+)
+box = None
+if isinstance(rect, dict) and {"left", "top", "width", "height"} <= rect.keys():
+    x1, y1 = float(rect["left"]), float(rect["top"])
+    x2, y2 = x1 + float(rect["width"]), y1 + float(rect["height"])
+    box = trk.clip_box([x1, y1, x2, y2], frame.shape)
+    st.session_state[f"{select_key}_box"] = box
+else:
+    box = st.session_state.get(f"{select_key}_box")
 
-if event and "x1" in event and event["unix_time"] != st.session_state.get(f"{select_key}_ts"):
-    sx, sy = frame.shape[1] / event["width"], frame.shape[0] / event["height"]
-    new_box = trk.clip_box([event["x1"] * sx, event["y1"] * sy, event["x2"] * sx, event["y2"] * sy], frame.shape)
-    st.session_state[f"{select_key}_ts"] = event["unix_time"]
-    st.session_state[f"{select_key}_box"] = new_box
-    if new_box is not None:
-        st.rerun()  # redraw the image above with the new box
-    st.warning("That rectangle is too small. Hold the mouse button and drag over the object.")
-if box is not None:
-    st.caption(f"Selected box {box} on frame {frame_idx}. Drag again to change it.")
+if box is None:
+    st.warning("Box is too small — enlarge it over the object.")
+else:
+    st.caption(f"Selected box {box} on frame {frame_idx}. Drag to move or resize.")
     crop = frame[box[1] : box[3], box[0] : box[2]]
-    st.image(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), caption=f"Crop {crop.shape[1]}x{crop.shape[0]}", width=min(crop.shape[1], 300))
+    if crop.size:
+        st.image(
+            cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
+            caption=f"Crop {crop.shape[1]}x{crop.shape[0]}",
+            width=min(crop.shape[1], 300),
+        )
 
 # --- 3. track -----------------------------------------------------------------
 st.header("3. Track with SAM2")
 run = st.button("Run SAM2 tracking", type="primary", disabled=box is None)
 if box is None:
-    st.caption("Draw a rectangle on the frame first.")
+    st.caption("Place the box over the object first.")
 
 if run:
     cfg = trk.TrackConfig(
@@ -202,30 +262,81 @@ if run:
         redetect_every=int(redetect_every),
         template_match_thresh=float(template_thresh),
         meters_per_pixel=float(meters_per_px),
+        output_full_res=bool(output_full_res),
+        use_motion_reseed=bool(use_motion_reseed),
     )
     out_dir = RUNS_DIR / f"{video_path.stem}_{datetime.now():%Y%m%d_%H%M%S}"
     bar = st.progress(0.0, text="Loading SAM2 (the first run may download weights)...")
-    live = st.empty()
+    col_track, col_diff = st.columns(2, gap="small")
+    live_track = col_track.empty()
+    live_diff = col_diff.empty()
     events_box = st.empty()
     events: list[str] = []
     motion_live = st.empty()
+    live_cols = st.columns(2, gap="medium")
+    with live_cols[0]:
+        st.subheader("Object speed (live)")
+        live_speed = st.empty()
+    with live_cols[1]:
+        st.subheader("Itinerary (live)")
+        live_path = st.empty()
+    speed_rows: list[dict] = []
+    path_rows: list[dict] = []
 
-    def on_progress(done: int, total: int, rec: dict, shown: np.ndarray) -> None:
+    def on_progress(done: int, total: int, rec: dict, shown: np.ndarray, diff_panel: np.ndarray | None) -> None:
         bar.progress(
             min(done / total, 1.0) if total else 0.0,
             text=f"Frame {rec['frame_idx']} · {done}/{total or '?'} · {rec['status']} · {rec['infer_ms']:.0f} ms",
         )
-        # `shown` already has the mask, the direction arrow, "Moving <direction> <speed>" and the
-        # camera-compensated frame-diff inset drawn on it by the tracker.
-        live.image(
-            cv2.cvtColor(shown, cv2.COLOR_BGR2RGB), output_format="JPEG",
-            caption="Latest tracked frame · red arrow = object's own motion (camera removed) · inset = frame difference",
-        )  # fmt: skip
-        if rec["speed_px_s"] is not None:
+        live_track.image(
+            cv2.cvtColor(shown, cv2.COLOR_BGR2RGB),
+            output_format="JPEG",
+            caption="Tracked frame · red arrow = object's own motion (camera removed)",
+            use_container_width=True,
+        )
+        panel = diff_panel if diff_panel is not None else np.zeros_like(shown)
+        live_diff.image(
+            cv2.cvtColor(panel, cv2.COLOR_BGR2RGB),
+            output_format="JPEG",
+            caption="Frame diff (camera removed) · same size",
+            use_container_width=True,
+        )
+        speed = rec.get("speed_px_s")
+        ref_x, ref_y = rec.get("ref_x"), rec.get("ref_y")
+        if speed is not None:
             cam = "" if rec["cam_ok"] else " (camera estimate failed, last one reused)"
             motion_live.markdown(
-                f"**Moving {rec['direction']}** · {motion.speed_text(rec['speed_px_s'], meters_per_px)}{cam}"
+                f"**Moving {rec['direction']}** · {motion.speed_text(speed, meters_per_px)}{cam}"
             )
+            row = {"time_s": rec["time_s"], "speed_px_s": float(speed)}
+            if meters_per_px > 0:
+                row["speed_kmh"] = float(speed) * float(meters_per_px) * 3.6
+            speed_rows.append(row)
+            live_speed.line_chart(pd.DataFrame(speed_rows).set_index("time_s"), use_container_width=True)
+        if (
+            speed is not None
+            and ref_x is not None
+            and ref_y is not None
+            and np.isfinite(float(ref_x))
+            and np.isfinite(float(ref_y))
+        ):
+            path_rows.append(
+                {
+                    "ref_x": float(ref_x),
+                    "ref_y": float(ref_y),
+                    "speed_px_s": float(speed),
+                    "time_s": float(rec["time_s"]),
+                }
+            )
+            # redraw every few points so UI stays responsive
+            if len(path_rows) == 1 or len(path_rows) % 2 == 0 or done >= (total or done):
+                path_df = pd.DataFrame(path_rows)
+                fig = itinerary_figure(
+                    path_df,
+                    title=f"Live itinerary ({len(path_rows)} pts) — camera removed",
+                )
+                live_path.pyplot(fig, clear_figure=True)
+                plt.close(fig)
         if rec["status"] != "track":
             score = f" (match {rec['match_score']})" if rec["match_score"] is not None else ""
             events.append(f"frame {rec['frame_idx']}: {rec['status']}{score}")
@@ -248,11 +359,17 @@ if result:
     st.header("Result")
     st.caption(f"Video: {result['video_name']} · saved in {result['video_path'].parent}")
     m = result["metrics"]
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Frames tracked", m["processed_frames"])
     c2.metric("Mask found", f"{m['track_continuity']:.0%}", help="Share of frames with a usable SAM2 mask")
     c3.metric("Mean step time", f"{m['mean_infer_ms']:.0f} ms", help=f"{m['mean_infer_fps']:.2f} FPS on {m['device']}")
     c4.metric("Re-seeds ok", f"{m['reseed_successes']}/{m['reseed_attempts']}")
+    c5.metric(
+        "Output",
+        m.get("output_size", "?"),
+        f"detect @{m.get('detect_width', process_width)}px",
+        delta_color="off",
+    )
 
     if result["browser_playable"]:
         st.video(str(result["video_path"]))
@@ -283,28 +400,31 @@ if result:
             k4.metric("Mean / max speed", f"{summary['mean_speed_kmh']:.1f} / {summary['max_speed_kmh']:.1f} km/h")
         else:
             k4.metric("Real speed", "unknown", "set meters per pixel in the sidebar", delta_color="off")
-        cam_share = m.get("camera_motion_ok", 0.0)
-        st.caption(
-            "Camera motion is removed: background points are tracked between consecutive frames and the camera "
-            "motion is fitted with RANSAC, so only the object's own motion is left. "
-            f"Camera motion was estimated on {cam_share:.0%} of the frame pairs"
-            + (" (low: few background features, treat direction and speed as unreliable). " if cam_share < 0.7 else ". ")
-            + "Real speed also needs the scale (meters per pixel) at the object's distance."
-        )
-        ok = df.dropna(subset=["cx", "cy"])
-        fig, (ax_raw, ax_ref) = plt.subplots(1, 2, figsize=(12, 4))
-        for ax, x, y, title in (
-            (ax_raw, ok["cx"], ok["cy"], "Raw position in the image (camera motion included)"),
-            (ax_ref, ok["ref_x"], ok["ref_y"], "Stabilized position (camera removed)"),
-        ):
-            ax.plot(x, y, color="gray", lw=0.6)
-            sc = ax.scatter(x, y, c=ok["time_s"], cmap="viridis", s=16)
-            ax.invert_yaxis()  # image coordinates: y grows downward
-            ax.set_aspect("equal")
-            ax.set_title(title, fontsize=10)
-        fig.colorbar(sc, ax=[ax_raw, ax_ref], label="time (s)")
-        st.pyplot(fig)
-        plt.close(fig)
+
+        st.subheader("Itinerary (object motion only · speed heatmap)")
+        path = df.dropna(subset=["ref_x", "ref_y", "speed_px_s", "time_s"]).copy()
+        if path.empty:
+            st.info("Not enough stabilized points for an itinerary.")
+        else:
+            fig_p = itinerary_figure(path)
+            st.pyplot(fig_p)
+            plt.close(fig_p)
+            st.caption(
+                f"Full duration {path['time_s'].iloc[0]:.2f}s → {path['time_s'].iloc[-1]:.2f}s · "
+                f"{len(path)} points · object motion only (drone/camera pan removed)"
+            )
+
+        st.subheader("Object speed over time")
+        speed_plot = df.dropna(subset=["speed_px_s"]).set_index("time_s")
+        if speed_plot.empty:
+            st.info("No speed samples yet.")
+        else:
+            cols = ["speed_px_s"] + (["speed_kmh"] if meters_per_px > 0 and "speed_kmh" in speed_plot.columns else [])
+            st.line_chart(speed_plot[cols], use_container_width=True)
+            st.caption(
+                "Speed (px/s)"
+                + (" and km/h" if "speed_kmh" in cols else " — set meters per pixel in the sidebar for km/h")
+            )
 
     motion_cols = ["frame_idx", "time_s", "status", "direction", "speed_px_s", "ref_x", "ref_y", "cam_ok"]
     motion_cols = [c for c in motion_cols + ["direction_deg", "speed_m_s", "speed_kmh"] if c in df.columns]
@@ -317,6 +437,6 @@ if result:
     tab_events.dataframe(df[df["status"] != "track"], use_container_width=True)
     tab_area.line_chart(df.set_index("frame_idx")["mask_area_ratio"])
     if has_motion:
-        tab_speed.line_chart(df.set_index("time_s")["speed_px_s"])
+        tab_speed.line_chart(df.dropna(subset=["speed_px_s"]).set_index("time_s")["speed_px_s"])
     else:
         tab_speed.info("Run the tracking again to get speed.")

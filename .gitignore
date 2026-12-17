@@ -24,3 +24,6 @@ runs/
 # Local assets / OS junk
 download/
 .DS_Store
+
+# Env-local agent skill symlink (into site-packages)
+.agents/
