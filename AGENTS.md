@@ -4,16 +4,17 @@ Guidance for coding agents in this repo.
 
 ## Goal
 
-Click or specify an area on a live camera/drone stream to select an object; the system keeps detecting that object and similar ones across the video stream, with no training. Next step: estimate the object's movement. Starter: Ultralytics **YOLOE** visual prompts (`notebooks/test_visual_prompt.ipynb`). Compare with SAM2 tracking in `notebooks/02_sam2_track_yolo_dinov2.ipynb`.
+Click or specify an area on a live camera/drone stream to select an object; the system keeps detecting that object and similar ones across the video stream, with no training. Next step: estimate the object's movement. Starter: Ultralytics **YOLOE** visual prompts (`notebooks/test_visual_prompt.ipynb`). Compare with SAM2 tracking in `notebooks/02_sam2_track.ipynb`.
 
 ## Layout
 
 ```
 .devcontainer/   # Dockerfile + devcontainer.json
-notebooks/       # experiments (00 read video, 01 YOLOE, 02 SAM2)
+notebooks/       # experiments (00 read video, 01 YOLOE, 02 SAM2, 03 draw/crop a frame)
 data/            # local samples only (gitignored)
 download/        # Colab/local assets (gitignored)
-src/             # add when code is reusable
+src/             # reusable code (sam2_tracker.py)
+app.py           # Streamlit app: upload video, draw box, SAM2 track (streamlit run app.py)
 ```
 
 ## Dev environment

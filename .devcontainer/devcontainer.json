@@ -3,6 +3,7 @@
   "build": {
     "dockerfile": "Dockerfile"
   },
+  "forwardPorts": [8501],
   "postCreateCommand": "echo 'all is ok'",
   "customizations": {
     "vscode": {

@@ -9,3 +9,7 @@ torch
 torchvision
 jupyter
 ipykernel
+streamlit
+streamlit-image-coordinates
+imageio-ffmpeg
+pandas
