@@ -40,3 +40,4 @@ app.py           # Streamlit app: upload video, draw box, SAM2 track (streamlit 
 ## Extra rules
 
 - For GitHub tasks, prefer the `gh` CLI (`gh auth`, `gh pr`, `gh api`).
+- if conda is there use conda activate drone-click-detect if not conda available continue with python or pip directly

@@ -19,6 +19,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from .motion import MotionEstimator, annotate
+
 OBJ_ID = 0
 MIN_TEMPLATE_PX = 8
 
@@ -34,6 +36,9 @@ class TrackConfig:
     lost_streak: int = 2  # consecutive lost frames before re-seeding
     redetect_every: int = 8  # also try re-seeding periodically while lost
     template_match_thresh: float = 0.35
+    motion_smooth: int = 5  # direction/speed over the last N tracked frames (camera motion removed)
+    show_diff: bool = True  # inset with the camera-compensated difference of two consecutive frames
+    meters_per_pixel: float = 0.0  # 0 = unknown: speed in px/s only; set it to also show km/h
 
 
 # --- video / image helpers -------------------------------------------------
@@ -216,6 +221,11 @@ def transcode_h264(src: Path, dst: Path) -> bool:
 ProgressFn = Callable[[int, int, dict, np.ndarray], None]
 
 
+def _num(v: float, scale: float = 1.0, nd: int = 1) -> float | None:
+    """Rounded value for the logs; None (empty / null) instead of NaN."""
+    return round(v * scale, nd) if math.isfinite(v) else None
+
+
 def track_video(
     video_path: str | Path,
     seed_frame: int,
@@ -256,6 +266,7 @@ def track_video(
         seed_box = [float(v) for v in box]
 
         sam = load_sam(cfg, device)
+        est = MotionEstimator(frame.shape[1], smooth=cfg.motion_smooth, show_diff=cfg.show_diff)
 
         available = max(1, math.ceil((info["n_frames"] - seed_frame) / stride)) if info["n_frames"] else 0
         total = min(available, cfg.max_frames) if (cfg.max_frames and available) else (cfg.max_frames or available)
@@ -300,6 +311,8 @@ def track_video(
 
             stats = mask_stats(mask) if ok_mask else None
             dt = time.perf_counter() - t0
+            # direction + speed with the camera motion removed (needs the previous processed frame)
+            mo = est.update(frame, mask if ok_mask else None, raw_idx / info["fps"])
             rec = {
                 "frame_idx": raw_idx,
                 "time_s": round(raw_idx / info["fps"], 3),
@@ -314,6 +327,15 @@ def track_video(
                 "cy": round(stats["centroid"][1] * to_orig, 1) if stats else None,
                 "match_score": round(score, 3) if score is not None else None,
                 "infer_ms": round(dt * 1000, 1),
+                # object position in first-frame coordinates (camera removed), original-video px
+                "ref_x": _num(mo["ref_x"], to_orig),
+                "ref_y": _num(mo["ref_y"], to_orig),
+                "vx_px_s": _num(mo["vx"], to_orig),
+                "vy_px_s": _num(mo["vy"], to_orig),
+                "speed_px_s": _num(mo["speed"], to_orig),
+                "direction": mo["direction"],
+                "cam_ok": bool(mo["cam_ok"]),
+                "cam_inlier_ratio": round(mo["cam_ratio"], 3),
             }
             records.append(rec)
 
@@ -322,6 +344,7 @@ def track_video(
                 shown, f"SAM2  frame {raw_idx}  {1.0 / max(dt, 1e-6):.1f} FPS  {status}",
                 (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2,
             )  # fmt: skip
+            annotate(shown, mo, to_orig, cfg.meters_per_pixel)  # arrow, direction + speed, frame-diff inset
             if writer is None:
                 writer = cv2.VideoWriter(
                     str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"),
@@ -367,6 +390,7 @@ def track_video(
         "wall_seconds": elapsed,
         "reseed_attempts": n_reseed,
         "reseed_successes": n_reseed_ok,
+        "camera_motion_ok": sum(r["cam_ok"] for r in records[1:]) / max(len(records) - 1, 1),
     }
 
     csv_path, json_path = out_dir / "detections.csv", out_dir / "detections.json"

@@ -13,3 +13,4 @@ streamlit
 streamlit-image-coordinates
 imageio-ffmpeg
 pandas
+psutil
