@@ -19,7 +19,15 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from .motion import MotionEstimator, annotate
+from .motion import (
+    MotionEstimator,
+    annotate,
+    colorize_diff,
+    mask_on_motion,
+    motion_blob_box,
+    overlay_font,
+    overlay_text_y,
+)
 
 OBJ_ID = 0
 MIN_TEMPLATE_PX = 8
@@ -29,7 +37,7 @@ MIN_TEMPLATE_PX = 8
 class TrackConfig:
     sam_model: str = "sam2.1_b.pt"  # name (auto-download) or path; lighter: sam2.1_t.pt
     imgsz_sam: int = 1024
-    process_width: int = 1280  # frames wider than this are downscaled (never upscaled)
+    process_width: int = 640  # low-res width for SAM2 detect/track (never upscaled)
     frame_stride: int = 2  # process every Nth frame
     max_frames: int = 120  # 0 = until the end of the video
     lost_area_ratio: float = 0.002  # mask area / frame area below this => lost
@@ -37,8 +45,12 @@ class TrackConfig:
     redetect_every: int = 8  # also try re-seeding periodically while lost
     template_match_thresh: float = 0.35
     motion_smooth: int = 5  # direction/speed over the last N tracked frames (camera motion removed)
-    show_diff: bool = True  # inset with the camera-compensated difference of two consecutive frames
+    show_diff: bool = True  # live side panel: camera-compensated frame difference
     meters_per_pixel: float = 0.0  # 0 = unknown: speed in px/s only; set it to also show km/h
+    output_full_res: bool = True  # write tracked.mp4 at input resolution; detect still uses process_width
+    use_motion_reseed: bool = True  # if SAM2 drifts off the bright frame-diff blob, re-prompt there
+    motion_align_frac: float = 0.08  # min share of mask pixels that must sit on motion-diff "hot" area
+    motion_blob_min_area: float = 0.0006  # min blob area / frame area to trust as a mover
 
 
 # --- video / image helpers -------------------------------------------------
@@ -112,12 +124,24 @@ def clip_box(box, shape) -> list[int] | None:
 
 
 def template_match_box(
-    frame: np.ndarray, template: np.ndarray, *, thresh: float
+    frame: np.ndarray, template: np.ndarray, *, thresh: float, roi: list[float] | None = None
 ) -> tuple[list[float] | None, float]:
-    """Multi-scale OpenCV match of the seed crop -> box for SAM2."""
+    """Multi-scale OpenCV match of the seed crop -> box for SAM2.
+
+    If `roi` (xyxy) is set, search only inside that region (e.g. the motion blob).
+    """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     tmpl0 = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
     th0, tw0 = tmpl0.shape[:2]
+    ox = oy = 0
+    if roi is not None:
+        x1, y1, x2, y2 = map(int, roi)
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(gray.shape[1], x2), min(gray.shape[0], y2)
+        if x2 - x1 < MIN_TEMPLATE_PX or y2 - y1 < MIN_TEMPLATE_PX:
+            return None, -1.0
+        gray = gray[y1:y2, x1:x2]
+        ox, oy = x1, y1
     best_val, best_box = -1.0, None
     for scale in (0.35, 0.5, 0.7, 1.0, 1.3, 1.6):
         tw, th = max(MIN_TEMPLATE_PX, int(tw0 * scale)), max(MIN_TEMPLATE_PX, int(th0 * scale))
@@ -128,11 +152,51 @@ def template_match_box(
         _, max_val, _, max_loc = cv2.minMaxLoc(score)
         if float(max_val) > best_val:
             best_val = float(max_val)
-            x1, y1 = max_loc
+            x1, y1 = max_loc[0] + ox, max_loc[1] + oy
             best_box = [float(x1), float(y1), float(x1 + tw), float(y1 + th)]
     if best_box is None or best_val < thresh:
         return None, best_val
     return best_box, best_val
+
+
+def _iou_xyxy(a: list[float], b: list[float]) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    den = area_a + area_b - inter
+    return float(inter / den) if den > 0 else 0.0
+
+
+def pick_reseed_box(
+    frame: np.ndarray,
+    template: np.ndarray,
+    diff: np.ndarray | None,
+    cfg: TrackConfig,
+) -> tuple[list[float] | None, float, str]:
+    """Prefer a box on the moving blob; refine with the seed template when possible."""
+    motion_box, motion_score = (None, 0.0)
+    if diff is not None and cfg.use_motion_reseed:
+        motion_box, motion_score = motion_blob_box(diff, min_area_ratio=cfg.motion_blob_min_area)
+        motion_box = clip_box(motion_box, frame.shape) if motion_box is not None else None
+
+    tmpl_box, tmpl_score = template_match_box(frame, template, thresh=cfg.template_match_thresh)
+    if motion_box is not None:
+        # refine: template match inside / near the motion blob
+        refined, ref_score = template_match_box(
+            frame, template, thresh=max(0.2, cfg.template_match_thresh * 0.75), roi=motion_box
+        )
+        if refined is not None:
+            return refined, float(ref_score), "motion+template"
+        if tmpl_box is not None and _iou_xyxy(motion_box, tmpl_box) >= 0.1:
+            return tmpl_box, float(tmpl_score), "template∩motion"
+        return motion_box, float(motion_score), "motion"
+    if tmpl_box is not None:
+        return tmpl_box, float(tmpl_score), "template"
+    return None, 0.0, "miss"
 
 
 # --- SAM2 -------------------------------------------------------------------
@@ -178,14 +242,41 @@ def mask_stats(mask: np.ndarray | None) -> dict | None:
     }
 
 
+def upscale_mask(mask: np.ndarray, out_shape) -> np.ndarray:
+    """Nearest-neighbor resize of a bool mask to `(H, W)` (or full BGR shape)."""
+    h, w = out_shape[:2]
+    if mask.shape[:2] == (h, w):
+        return mask.astype(bool)
+    return cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+
+
+def scale_motion_for_frame(mo: dict, sx: float, sy: float) -> dict:
+    """Map motion drawing fields from detect-resolution into another frame's pixel space."""
+    out = dict(mo)
+
+    def _s(key: str, s: float) -> None:
+        v = out.get(key)
+        if v is not None and math.isfinite(float(v)):
+            out[key] = float(v) * s
+
+    _s("cx", sx)
+    _s("cy", sy)
+    _s("vcx", sx)
+    _s("vcy", sy)
+    return out
+
+
 def overlay_mask(frame: np.ndarray, mask: np.ndarray, color=(0, 255, 255), alpha=0.45) -> np.ndarray:
     out = frame.copy()
+    if mask.shape[:2] != frame.shape[:2]:
+        mask = upscale_mask(mask, frame.shape)
     color_img = np.zeros_like(out)
     color_img[mask] = color
     out[mask] = cv2.addWeighted(out, 1 - alpha, color_img, alpha, 0)[mask]
     stats = mask_stats(mask)
     if stats is not None:
-        out = draw_box(out, stats["box"], color=color)
+        thick = max(2, int(round(frame.shape[1] / 480)))
+        out = draw_box(out, stats["box"], color=color, thickness=thick)
     return out
 
 
@@ -218,7 +309,8 @@ def transcode_h264(src: Path, dst: Path) -> bool:
 
 # --- main entry point -------------------------------------------------------
 
-ProgressFn = Callable[[int, int, dict, np.ndarray], None]
+# done, total, record, tracked frame (BGR), frame-diff panel (BGR or None)
+ProgressFn = Callable[[int, int, dict, np.ndarray, np.ndarray | None], None]
 
 
 def _num(v: float, scale: float = 1.0, nd: int = 1) -> float | None:
@@ -235,11 +327,12 @@ def track_video(
     progress: ProgressFn | None = None,
     device: str | None = None,
 ) -> dict:
-    """Track the object in `seed_box` (xyxy, on frame `seed_frame` resized to cfg.process_width).
+    """Track the object in `seed_box` (xyxy on the detect-resolution frame).
 
-    Tracks forward from `seed_frame`. Writes tracked.mp4, detections.csv and detections.json
-    to `out_dir` and returns {"records", "metrics", "video_path", "csv_path", "json_path",
-    "browser_playable"}. Box/centroid columns in the logs are in original-video pixels.
+    SAM2 runs on low-res frames (`cfg.process_width`) for speed. Positions (box /
+    centroid / speed) are mapped to original-video pixels. When `cfg.output_full_res`
+    is True, `tracked.mp4` is written at the **input resolution** with overlays;
+    the live `progress` preview stays low-res (track | frame-diff).
     """
     video_path, out_dir = Path(video_path), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -257,7 +350,9 @@ def track_video(
         if not ok:
             raise ValueError(f"Could not read seed frame {seed_frame}")
         frame = resize_keep_aspect(raw, cfg.process_width)
-        to_orig = info["width"] / frame.shape[1]  # processed px -> original-video px
+        to_orig = info["width"] / frame.shape[1]  # detect px -> original-video px
+        sx = raw.shape[1] / frame.shape[1]
+        sy = raw.shape[0] / frame.shape[0]
 
         box = clip_box(seed_box, frame.shape)
         if box is None:
@@ -288,31 +383,57 @@ def track_video(
                 mask = extract_mask(sam(source=frame), frame.shape)
 
             ok_mask = mask is not None and float(mask.mean()) >= cfg.lost_area_ratio
-            if ok_mask:
+            # Camera-removed frame-diff first (guides re-seed onto the bright mover)
+            mo = est.update(frame, mask if ok_mask else None, raw_idx / info["fps"])
+            drifted = (
+                bool(cfg.use_motion_reseed)
+                and ok_mask
+                and mo["diff"] is not None
+                and not mask_on_motion(mask, mo["diff"], min_frac=cfg.motion_align_frac)
+            )
+            if ok_mask and not drifted:
                 lost_streak = 0
             else:
-                lost_streak += 1
-                status = "lost"
-                if lost_streak >= cfg.lost_streak or (lost_streak > 0 and processed % cfg.redetect_every == 0):
+                if drifted:
+                    status = "drift"
+                else:
+                    lost_streak += 1
+                    status = "lost"
+                need_reseed = drifted or lost_streak >= cfg.lost_streak or (
+                    lost_streak > 0 and processed % cfg.redetect_every == 0
+                )
+                if need_reseed:
                     n_reseed += 1
-                    rb, score = template_match_box(frame, template, thresh=cfg.template_match_thresh)
+                    rb, score, how = pick_reseed_box(frame, template, mo["diff"], cfg)
                     if rb is None:
-                        status = "reseed_miss"
+                        status = f"reseed_miss({how})"
                     else:
                         new_mask = extract_mask(
                             sam(source=frame, bboxes=[rb], obj_ids=[OBJ_ID], update_memory=True), frame.shape
                         )
                         if new_mask is not None and float(new_mask.mean()) >= cfg.lost_area_ratio:
-                            mask, ok_mask, lost_streak = new_mask, True, 0
-                            n_reseed_ok += 1
-                            status = "reseed_ok"
+                            # accept only if the new mask sits on motion (when a diff exists)
+                            aligned = (
+                                mo["diff"] is None
+                                or not cfg.use_motion_reseed
+                                or mask_on_motion(new_mask, mo["diff"], min_frac=cfg.motion_align_frac * 0.5)
+                            )
+                            if aligned or how.startswith("motion"):
+                                mask, ok_mask, lost_streak = new_mask, True, 0
+                                n_reseed_ok += 1
+                                status = f"reseed_{how}"
+                                # refresh drawing centroid for this frame
+                                st = mask_stats(mask)
+                                if st is not None:
+                                    mo = dict(mo)
+                                    mo["cx"], mo["cy"] = st["centroid"]
+                            else:
+                                status = f"reseed_weak({how})"
                         else:
-                            status = "reseed_weak"
+                            status = f"reseed_weak({how})"
 
             stats = mask_stats(mask) if ok_mask else None
             dt = time.perf_counter() - t0
-            # direction + speed with the camera motion removed (needs the previous processed frame)
-            mo = est.update(frame, mask if ok_mask else None, raw_idx / info["fps"])
             rec = {
                 "frame_idx": raw_idx,
                 "time_s": round(raw_idx / info["fps"], 3),
@@ -339,21 +460,49 @@ def track_video(
             }
             records.append(rec)
 
+            # Live preview stays low-res (fast UI): track | frame-diff
             shown = overlay_mask(frame, mask) if ok_mask else frame.copy()
+            font = overlay_font(shown)
+            thick = max(2, int(round(shown.shape[1] / 640)))
             cv2.putText(
                 shown, f"SAM2  frame {raw_idx}  {1.0 / max(dt, 1e-6):.1f} FPS  {status}",
-                (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2,
+                (12, overlay_text_y(shown, 1)), cv2.FONT_HERSHEY_SIMPLEX, font, (0, 255, 255), thick,
             )  # fmt: skip
-            annotate(shown, mo, to_orig, cfg.meters_per_pixel)  # arrow, direction + speed, frame-diff inset
+            annotate(shown, mo, to_orig, cfg.meters_per_pixel)  # motion text on line 2
+            h, w = shown.shape[:2]
+            if mo["diff"] is not None:
+                diff_panel = colorize_diff(mo["diff"], (w, h))
+            else:
+                diff_panel = np.zeros_like(shown)
+                cv2.putText(
+                    diff_panel, "frame diff (waiting…)", (12, overlay_text_y(diff_panel, 1)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 2,
+                )  # fmt: skip
+
+            # Output video: full input resolution overlays (positions upscaled from detect)
+            if cfg.output_full_res:
+                out_frame = overlay_mask(raw, mask) if ok_mask else raw.copy()
+                mo_hi = scale_motion_for_frame(mo, sx, sy)
+                font_hi = overlay_font(out_frame)
+                thick_hi = max(2, int(round(out_frame.shape[1] / 640)))
+                cv2.putText(
+                    out_frame,
+                    f"SAM2  frame {raw_idx}  detect@{frame.shape[1]}px  {1.0 / max(dt, 1e-6):.1f} FPS  {status}",
+                    (12, overlay_text_y(out_frame, 1)), cv2.FONT_HERSHEY_SIMPLEX, font_hi, (0, 255, 255), thick_hi,
+                )  # fmt: skip
+                annotate(out_frame, mo_hi, to_orig, cfg.meters_per_pixel)  # motion text on line 2
+            else:
+                out_frame = shown
+
             if writer is None:
                 writer = cv2.VideoWriter(
                     str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"),
-                    max(1.0, info["fps"] / stride), (shown.shape[1], shown.shape[0]),
+                    max(1.0, info["fps"] / stride), (out_frame.shape[1], out_frame.shape[0]),
                 )  # fmt: skip
-            writer.write(shown)
+            writer.write(out_frame)
             processed += 1
             if progress is not None:
-                progress(processed, total, rec, shown)
+                progress(processed, total, rec, shown, diff_panel)
 
             if cfg.max_frames and processed >= cfg.max_frames:
                 break
@@ -363,7 +512,10 @@ def track_video(
             if not ok:
                 break
             raw_idx += stride
-            frame = resize_keep_aspect(nxt, cfg.process_width)
+            raw = nxt
+            frame = resize_keep_aspect(raw, cfg.process_width)
+            sx = raw.shape[1] / frame.shape[1]
+            sy = raw.shape[0] / frame.shape[0]
     finally:
         cap.release()
         if writer is not None:
@@ -382,9 +534,12 @@ def track_video(
         "device": device,
         "sam_model": cfg.sam_model,
         "seed_frame": int(seed_frame),
+        "detect_width": int(cfg.process_width),
+        "output_full_res": bool(cfg.output_full_res),
+        "output_size": f"{info['width']}x{info['height']}" if cfg.output_full_res else f"detect@{cfg.process_width}",
         "processed_frames": processed,
         "frames_with_mask": n_ok,
-        "track_continuity": n_ok / processed,
+        "track_continuity": n_ok / processed if processed else 0.0,
         "mean_infer_ms": mean_dt * 1000,
         "mean_infer_fps": 1.0 / mean_dt if mean_dt > 0 else 0.0,
         "wall_seconds": elapsed,
